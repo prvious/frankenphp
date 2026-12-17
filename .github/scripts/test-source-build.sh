@@ -6,8 +6,8 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 export PATH="$tmp/bin:$PATH" CALLS="$tmp/calls" GH_TOKEN=fixture-token
-export FIXTURE_PHP_RELEASES='{"8.4":"8.4.27","8.5":"8.5.12","8.6":"8.6.1"}'
-export FIXTURE_OLD_PHP_VERSION=8.4.26
+export FIXTURE_PHP_RELEASES='{"8.4":"8.4.29","8.5":"8.5.14","8.6":"8.6.1"}'
+export FIXTURE_OLD_PHP_VERSION=8.4.28
 export FIXTURE_PHP_SHA256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 export FIXTURE_FRANKENPHP_VERSION=v1.13.5
 export FIXTURE_FRANKENPHP_REVISION=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -39,8 +39,12 @@ for arg; do [[ "$arg" != "Authorization: Bearer fixture-token" ]] || auth=true; 
 case "$url" in
     https://www.php.net/releases/*)
         [[ "$auth" == false ]]
-        version="$(jq -er --arg minor "${url##*=}" '.[$minor]' <<< "$FIXTURE_PHP_RELEASES")"
+        minor="${url#*version=}"
+        minor="${minor%%&*}"
+        version="$(jq -er --arg minor "$minor" '.[$minor]' <<< "$FIXTURE_PHP_RELEASES")"
         [[ "$CASE" != wrong-minor ]] || version=8.3.42
+        [[ "$CASE" != stale-84 || "$minor" != 8.4 ]] || version=8.4.28
+        [[ "$CASE" != stale-85 || "$minor" != 8.5 ]] || version=8.5.13
         checksum="$FIXTURE_PHP_SHA256"
         [[ "$CASE" != bad-checksum ]] || checksum=invalid
         jq -n --arg version "$version" --arg sha "$checksum" \
@@ -65,7 +69,11 @@ MOCK
 
 cat > "$tmp/bin/date" <<'MOCK'
 #!/bin/sh
-echo 2
+case "$*" in
+    "+%s") echo 1797522967 ;;
+    "-u +%u") echo 2 ;;
+    *) exit 1 ;;
+esac
 MOCK
 
 cat > "$tmp/bin/docker" <<'MOCK'
@@ -115,15 +123,26 @@ jq -e --slurpfile metadata "$tmp/metadata.json" '
         and .value.args.FRANKENPHP_VERSION == env.FIXTURE_FRANKENPHP_VERSION
         and .value.args.FRANKENPHP_REVISION == env.FIXTURE_FRANKENPHP_REVISION)' "$tmp/resolved.json" > /dev/null
 [[ "$(wc -l < "$CALLS")" -eq 4 ]] || fail "expected one lookup per PHP minor, one FrankenPHP release and one commit"
+for minor in 8.4 8.5; do
+    grep -Fxq "https://www.php.net/releases/?json&version=$minor&cachebuster=1797522967" "$CALLS" \
+        || fail "missing cache buster for PHP $minor"
+done
+
+# Floors are inclusive and allow later patches, including a wider patch number.
+FIXTURE_PHP_RELEASES='{"8.4":"8.4.100","8.5":"8.5.15"}' resolve same \
+    | jq -e '([.target[].args.PHP_VERSION] | unique) == ["8.4.100", "8.5.15"]' > /dev/null
 
 # A new minor or suite in Bake needs no resolver changes. The compiler owns the signing keys.
 printf '%s\n' '{"target":{"local-dev":{"args":{"PHP_MINOR":"8.6","DEBIAN_SUITE":"forky"}}}}' \
     | CASE=same bash "$repo/docker/resolve-sources.sh" \
     | jq -e '.target["local-dev"].args.PHP_VERSION == (env.FIXTURE_PHP_RELEASES | fromjson | .["8.6"])' > /dev/null
 
-for scenario in wrong-minor bad-checksum prerelease bad-revision; do
+for scenario in stale-84 stale-85 wrong-minor bad-checksum prerelease bad-revision; do
     if resolve "$scenario" > "$tmp/output" 2> "$tmp/error"; then fail "resolver accepted $scenario"; fi
     [[ ! -s "$tmp/output" ]] || fail "resolver emitted partial output for $scenario"
+    if [[ "$scenario" == stale-* ]]; then
+        grep -q 'Stale PHP release' "$tmp/error" || fail "missing minimum release error for $scenario"
+    fi
 done
 
 [[ "$(plan same)" == '["php-8-4-trixie-dev"]' ]] || fail "unchanged sources should rebuild only dev"

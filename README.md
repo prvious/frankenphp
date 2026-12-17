@@ -115,6 +115,15 @@ dependencies; the build still downloads extension and development tools.
 If a later stable FrankenPHP release requires a newer Go major/minor,
 update `GO_VERSION` at the top of the Dockerfile.
 
+### PHP security updates
+
+`docker/resolve-sources.sh` adds a timestamp to each PHP release lookup to avoid
+stale CDN responses. It logs the selected versions and stops before building
+if a release falls below the minimum patch for its minor line. Newer stable
+patches are accepted automatically. When raising the minimums, update
+`minimum_patches` in the resolver and the boundary cases in
+`.github/scripts/test-source-build.sh`.
+
 ## Manually Rebuilding Published Images
 
 After this workflow change is integrated into the default branch (`main`), open **Actions → build image → Run workflow**, select `main`, and run it. You can also use:
