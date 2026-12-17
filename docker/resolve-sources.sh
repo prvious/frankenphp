@@ -21,15 +21,26 @@ minors="$(jq -er '
     | unique[]' <<< "$targets")"
 releases='{}'
 
+# Give each resolution a fresh URL. php.net can serve a cached previous release.
+cachebuster="$(date +%s)"
+# Minimum patch numbers for the December 2026 PHP security releases.
+minimum_patches='{"8.4":29,"8.5":14}'
+
 while IFS= read -r minor; do
-    php="$(fetch "https://www.php.net/releases/?json&version=${minor}" | jq -ce --arg minor "$minor" '
+    url="https://www.php.net/releases/?json&version=${minor}&cachebuster=${cachebuster}"
+    php="$(fetch "$url" | jq -ce --arg minor "$minor" --argjson minimums "$minimum_patches" '
         .version as $version
         | if ($version | type == "string" and test("^[0-9]+\\.[0-9]+\\.[0-9]+$") and startswith($minor + "."))
           then . else error("Unexpected PHP release: \($version)") end
+        | ($minimums[$minor] // 0) as $minimum
+        | if ($version | split(".")[2] | tonumber) < $minimum
+          then error("Stale PHP release: got \($version), need at least \($minor).\($minimum)")
+          else . end
         | [.source[] | select(.filename == "php-\($version).tar.xz") | .sha256] as $checksums
         | if ($checksums | length) == 1 and ($checksums[0] | test("^[a-f0-9]{64}$"))
           then {PHP_VERSION: $version, PHP_SHA256: $checksums[0]}
           else error("Missing or invalid PHP archive checksum") end')"
+    jq -r '"Resolved PHP \(.PHP_VERSION)"' <<< "$php" >&2
     releases="$(jq -c --arg minor "$minor" --argjson php "$php" '.[$minor] = $php' <<< "$releases")"
 done <<< "$minors"
 
