@@ -17,9 +17,20 @@ const DEV_EXTENSIONS = [
     ...DEV_ONLY_EXTENSIONS,
 ];
 
-const PRODUCTION_BINARIES = ['php', 'frankenphp', 'composer', 'node', 'pnpm', 'psql', 'mysql', 'supervisord', 'jpegoptim', 'optipng', 'pngquant', 'gifsicle', 'ffmpeg', 'svgo', 'avifenc', 'zsh'];
+const PRODUCTION_BINARIES = [
+    'php', 'frankenphp', 'node', 'psql', 'mysql', 'supervisord', 'pgrep', 'curl', 'bash',
+    'jpegoptim', 'optipng', 'pngquant', 'gifsicle', 'ffmpeg', 'ffprobe', 'svgo', 'avifenc',
+    'healthcheck-horizon', 'healthcheck-octane', 'healthcheck-queue', 'healthcheck-schedule',
+];
 
-const DEV_ONLY_BINARIES = ['gh', 'eza', 'htop', 'nano', 'fzf', 'zoxide', 'starship', 'opencode'];
+const DEV_ONLY_BINARIES = ['composer', 'pnpm', 'pnpx', 'git', 'unzip'];
+
+const EXCLUDED_BINARIES = [
+    'php-cgi', 'phpdbg', 'phpize', 'php-config', 'pecl', 'pear', 'install-php-extensions',
+    'docker-php-ext-install', 'docker-php-ext-enable', 'docker-php-ext-configure', 'docker-php-source',
+    'gcc', 'g++', 'cc', 'make', 'cmake', 'go', 'nasm', 'autoconf', 'dpkg-buildpackage', 'pkg-config', 're2c',
+    'zsh', 'gh', 'eza', 'htop', 'nano', 'fzf', 'zoxide', 'starship', 'opencode', 'gs',
+];
 
 const DEV_BINARIES = [
     ...PRODUCTION_BINARIES,
@@ -27,9 +38,10 @@ const DEV_BINARIES = [
 ];
 
 const PRODUCTION_BINARY_CHECKS = [
-    'composer' => 'composer --version',
     'psql' => 'psql --version',
+    'pg_dump' => 'pg_dump --version',
     'mysql' => 'mysql --version',
+    'mysqldump' => 'mysqldump --version',
     'supervisord' => 'supervisord --version',
     'jpegoptim' => 'jpegoptim --version',
     'optipng' => 'optipng -version',
@@ -37,18 +49,13 @@ const PRODUCTION_BINARY_CHECKS = [
     'gifsicle' => 'gifsicle --version',
     'svgo' => 'svgo --version',
     'avifenc' => 'avifenc --version',
-    'zsh' => 'zsh --version',
+    'odbcinst' => 'odbcinst -q -d -n "ODBC Driver 18 for SQL Server"',
 ];
 
 const DEV_ONLY_BINARY_CHECKS = [
-    'gh' => 'gh --version',
-    'eza' => 'eza --version',
-    'htop' => 'htop --version',
-    'nano' => 'nano --version',
-    'fzf' => 'fzf --version',
-    'zoxide' => 'zoxide --version',
-    'starship' => 'starship --version',
-    'opencode' => 'opencode --version',
+    'composer' => 'composer --version',
+    'git' => 'git --version',
+    'unzip' => 'unzip -v',
 ];
 
 class Colors
@@ -191,6 +198,32 @@ function extensions(Runner $runner): void
         $runner->check("extension:{$extension}", extension_loaded($extension));
     }
 
+    $gd = function_exists('gd_info') ? gd_info() : [];
+    foreach (['FreeType', 'JPEG', 'PNG', 'WebP', 'AVIF', 'XPM'] as $feature) {
+        $runner->check("GD {$feature}", $gd["{$feature} Support"] ?? false);
+    }
+    $runner->check('FTP over TLS', function_exists('ftp_ssl_connect'));
+    $drivers = class_exists(PDO::class) ? PDO::getAvailableDrivers() : [];
+    foreach (['mysql', 'pgsql', 'sqlite', 'sqlsrv'] as $driver) {
+        $runner->check("PDO driver:{$driver}", in_array($driver, $drivers, true));
+    }
+
+    // ImageMagick loads some coders dynamically. Loading imagick.so alone
+    // cannot catch missing image format packages in a runtime-only stage.
+    if (extension_loaded('imagick')) {
+        foreach (['jpeg', 'png', 'webp', 'avif'] as $format) {
+            try {
+                $image = new Imagick();
+                $image->newImage(32, 24, 'red');
+                $image->setImageFormat($format);
+                $info = getimagesizefromstring($image->getImageBlob());
+                $runner->check("Imagick encodes {$format}", ($info['mime'] ?? null) === "image/{$format}");
+            } catch (ImagickException $exception) {
+                $runner->check("Imagick encodes {$format}", false, $exception->getMessage());
+            }
+        }
+    }
+
     if ($runner->environment === 'production') {
         foreach (DEV_ONLY_EXTENSIONS as $extension) {
             $runner->check(
@@ -212,6 +245,17 @@ function binaries(Runner $runner): void
         $runner->check("binary:{$binary}", $runner->commandExists($binary));
     }
 
+    foreach (EXCLUDED_BINARIES as $binary) {
+        $runner->check("excluded binary absent:{$binary}", !$runner->commandExists($binary));
+    }
+
+    $runner->check('no PHP build dependencies in environment', getenv('PHPIZE_DEPS') === false);
+    // Debian slim can include signed InRelease metadata without any package lists.
+    $runner->check('no APT package indexes in the image', glob('/var/lib/apt/lists/*_Packages*') === []);
+    foreach (['/usr/local/include/php', '/usr/local/lib/php/build', '/usr/local/lib/php/PEAR', '/usr/src/php.tar.xz', '/usr/src/php'] as $path) {
+        $runner->check("PHP build files absent:{$path}", !file_exists($path));
+    }
+
     $binaryChecks = $runner->environment === 'dev'
         ? [...PRODUCTION_BINARY_CHECKS, ...DEV_ONLY_BINARY_CHECKS]
         : PRODUCTION_BINARY_CHECKS;
@@ -225,6 +269,9 @@ function binaries(Runner $runner): void
     }
 
     if ($runner->environment === 'production') {
+        foreach (['/usr/local/lib/node_modules/pnpm', '/usr/lib/git-core', '/usr/bin/composer'] as $path) {
+            $runner->check("development files absent:{$path}", !file_exists($path));
+        }
         foreach (DEV_ONLY_BINARIES as $binary) {
             $runner->check(
                 "forbidden binary:{$binary}",
@@ -232,6 +279,78 @@ function binaries(Runner $runner): void
                 'must not be present in production'
             );
         }
+    }
+}
+
+/** Exercise the video operations used by Laravel and Media Library without external fixtures. */
+function video(Runner $runner): void
+{
+    $runner->printHeader("🎞️", "Checking Video Processing");
+
+    $expected = getenv('EXPECTED_FFMPEG_VERSION') ?: '';
+    $release = $expected !== '' ? preg_quote($expected, '/') : '7\.1\.\d+';
+    foreach (['ffmpeg', 'ffprobe'] as $binary) {
+        $version = shell_exec("/usr/bin/{$binary} -version 2>&1") ?? '';
+        $runner->check("{$binary} release and path", preg_match("/^{$binary} version {$release}\\s/", $version) === 1, $version);
+    }
+
+    // The generated fixture below only exercises H.264 input. Keep the other upload formats available too.
+    $decoders = shell_exec('ffmpeg -hide_banner -decoders 2>&1') ?? '';
+    foreach (['hevc', 'libdav1d', 'prores', 'vp8', 'vp9'] as $decoder) {
+        $runner->check("video decoder:{$decoder}", preg_match("/^ +V\\S+ +{$decoder} /m", $decoders) === 1);
+    }
+
+    $directory = sys_get_temp_dir() . '/video-' . bin2hex(random_bytes(8));
+    mkdir($directory, 0700);
+    $preview = escapeshellarg("{$directory}/preview.mp4");
+    $banner = escapeshellarg("{$directory}/banner.mp4");
+    $ffmpeg = 'ffmpeg -hide_banner -loglevel error -nostdin -y';
+    try {
+        $runner->check('one-pass H.264/AAC preview', $runner->commandSucceeds(
+            "{$ffmpeg} -f lavfi -i testsrc2=size=320x180:rate=60:duration=0.5 -f lavfi -i sine=duration=0.5 "
+            . "-vf scale=160:90 -c:v libx264 -b:v 300k -preset veryfast -c:a aac -b:a 96k "
+            . "-metadata title=private -movflags +faststart {$preview}"
+        ));
+        $runner->check('poster at 0.1 seconds', $runner->commandSucceeds(
+            "{$ffmpeg} -ss 0.1 -i {$preview} -frames:v 1 " . escapeshellarg("{$directory}/poster.jpg")
+        ) && (@getimagesize("{$directory}/poster.jpg")[2] ?? null) === IMAGETYPE_JPEG);
+
+        $scale = "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2";
+        $runner->check('silent H.264 banner', $runner->commandSucceeds(
+            "{$ffmpeg} -i {$preview} -map 0:v:0 -an -map_metadata -1 -map_chapters -1 -vf " . escapeshellarg($scale)
+            . " -fpsmax 30 -c:v libx264 -preset slow -crf 28 -x264-params aq-mode=3 -maxrate 2.5M -bufsize 5M "
+            . "-profile:v high -pix_fmt yuv420p -movflags +faststart {$banner}"
+        ));
+        $runner->check('representative JPEG thumbnail', $runner->commandSucceeds(
+            "{$ffmpeg} -i {$banner} -vf thumbnail -frames:v 1 -q:v 3 " . escapeshellarg("{$directory}/thumbnail.jpg")
+        ) && (@getimagesize("{$directory}/thumbnail.jpg")[2] ?? null) === IMAGETYPE_JPEG);
+
+        $probe = 'ffprobe -v error -show_streams -show_format -of json';
+        $input = json_decode(shell_exec("{$probe} {$preview}") ?? '', true);
+        $output = json_decode(shell_exec("{$probe} {$banner}") ?? '', true);
+        $runner->check('preview codecs', array_column($input['streams'] ?? [], 'codec_name') === ['h264', 'aac']);
+        $video = $output['streams'][0] ?? [];
+        $runner->check(
+            'silent banner at 30 fps without upscaling',
+            count($output['streams'] ?? []) === 1 && ($video['codec_name'] ?? '') === 'h264'
+                && $video['profile'] === 'High' && $video['pix_fmt'] === 'yuv420p'
+                && $video['r_frame_rate'] === '30/1' && $video['width'] === 160 && $video['height'] === 90
+        );
+        $runner->check(
+            'banner discards input metadata',
+            ($input['format']['tags']['title'] ?? '') === 'private' && !isset($output['format']['tags']['title'])
+        );
+        foreach (['preview', 'banner'] as $name) {
+            $data = (string) @file_get_contents("{$directory}/{$name}.mp4");
+            $moov = strpos($data, 'moov');
+            $mdat = strpos($data, 'mdat');
+            $runner->check("{$name} fast start", $moov !== false && $mdat !== false && $moov < $mdat);
+        }
+    } finally {
+        foreach (glob($directory . '/*') as $file) {
+            unlink($file);
+        }
+        rmdir($directory);
     }
 }
 
@@ -339,21 +458,35 @@ function sanity(Runner $runner): void
         'expected v' . NODE_MAJOR_VERSION . ".x, got {$nodeVersion}"
     );
 
-    $pnpmVersion = trim(@shell_exec('pnpm --version 2>/dev/null') ?? '');
+    $home = getenv('HOME') ?: '/home/deploy';
+    $account = posix_getpwuid(posix_geteuid());
+    $runner->check('runtime user has a Bash shell', ($account['shell'] ?? null) === '/bin/bash');
+    foreach (["{$home}/.oh-my-zsh", "{$home}/.zshrc", '/etc/profile.d/.env', '/config/opencode', '/data/opencode'] as $path) {
+        $runner->check("interactive tooling absent:{$path}", !file_exists($path));
+    }
     $runner->check(
-        'pnpm major version',
-        str_starts_with($pnpmVersion, PNPM_MAJOR_VERSION . '.'),
-        'expected ' . PNPM_MAJOR_VERSION . ".x, got {$pnpmVersion}"
+        'no bundled fonts',
+        $runner->commandSucceeds('test -z "$(find /usr/share/fonts -type f -print -quit 2>/dev/null)"')
     );
 
-    $home = getenv('HOME') ?: '/home/deploy';
-    $pnpmStorePath = trim(@shell_exec('pnpm store path 2>/dev/null') ?? '');
-    $expectedPath = "{$home}/.pnpm-store";
-    $runner->check(
-        'pnpm store path',
-        str_starts_with($pnpmStorePath, $expectedPath),
-        "expected {$expectedPath}, got {$pnpmStorePath}"
-    );
+    if ($runner->environment === 'dev') {
+        $pnpmVersion = trim(@shell_exec('pnpm --version 2>/dev/null') ?? '');
+        $runner->check(
+            'pnpm major version',
+            str_starts_with($pnpmVersion, PNPM_MAJOR_VERSION . '.'),
+            'expected ' . PNPM_MAJOR_VERSION . ".x, got {$pnpmVersion}"
+        );
+
+        $pnpmStorePath = trim(@shell_exec('pnpm store path 2>/dev/null') ?? '');
+        $expectedPath = "{$home}/.pnpm-store";
+        $runner->check(
+            'pnpm store path',
+            str_starts_with($pnpmStorePath, $expectedPath),
+            "expected {$expectedPath}, got {$pnpmStorePath}"
+        );
+    } else {
+        $runner->check('no pnpm store in production', getenv('pnpm_config_store_dir') === false && !file_exists("{$home}/.pnpm-store"));
+    }
 
     $psyshPath = "{$home}/.config/psysh";
     $runner->check(
@@ -424,6 +557,7 @@ function go(): never
 
     extensions($runner);
     binaries($runner);
+    video($runner);
     sanity($runner);
     sourceRuntime($runner);
 

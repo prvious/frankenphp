@@ -50,10 +50,18 @@ frankenphp="$(fetch https://api.github.com/repos/php/frankenphp/releases/latest 
 revision="$(fetch "https://api.github.com/repos/php/frankenphp/commits/${frankenphp}" | jq -er '
     .sha | if test("^[a-f0-9]{40}$") then . else error("Invalid FrankenPHP commit") end')"
 
-jq --argjson releases "$releases" --arg frankenphp "$frankenphp" --arg revision "$revision" '
+# Only follow signed 7.1 patch releases. The builder verifies the archive
+# against FFmpeg's pinned release signing key before extracting it.
+ffmpeg="$(fetch "https://ffmpeg.org/releases/?cachebuster=${cachebuster}" | jq -Rrse '
+    [scan("href=\"ffmpeg-7\\.1\\.([1-9][0-9]*)\\.tar\\.xz\\.asc\"") | .[0] | tonumber]
+    | max | if . >= 6 then "7.1.\(.)" else error("Expected FFmpeg 7.1.6 or newer on the 7.1 line") end')"
+echo "Resolved FFmpeg ${ffmpeg}" >&2
+
+jq --argjson releases "$releases" --arg frankenphp "$frankenphp" --arg revision "$revision" --arg ffmpeg "$ffmpeg" '
     {target: with_entries(.value = {
         args: ($releases[.value.args.PHP_MINOR] + {
             FRANKENPHP_VERSION: $frankenphp,
-            FRANKENPHP_REVISION: $revision
+            FRANKENPHP_REVISION: $revision,
+            FFMPEG_VERSION: $ffmpeg
         })
     })}' <<< "$targets"

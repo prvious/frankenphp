@@ -30,7 +30,8 @@ echo "${PHP_SHA256}  /usr/src/php.tar.xz" | sha256sum --check --strict
 
 # Verify the signature with php.net's keyring, then match the primary signer
 # against the pinned fingerprints for this PHP minor.
-export GNUPGHOME="$(mktemp -d)"
+GNUPGHOME="$(mktemp -d)"
+export GNUPGHOME
 trap 'rm -rf "$GNUPGHOME"' EXIT
 curl --retry 3 -fsSL -o "$GNUPGHOME/php.asc" "${url}.asc"
 curl --retry 3 -fsSL -o "$GNUPGHOME/php-keyring.asc" https://www.php.net/distributions/php-keyring.gpg
@@ -50,9 +51,9 @@ export PHP_BUILD_PROVIDER='https://github.com/prvious/frankenphp' PHP_UNAME='Lin
 arch="$(dpkg-architecture --query DEB_BUILD_GNU_TYPE)"
 multiarch="$(dpkg-architecture --query DEB_BUILD_MULTIARCH)"
 
-# Match the PHP ZTS image's core extension set, ini locations and toolchain
-# interface so existing PHP configuration and downstream extension builds work.
-# OPcache is shared in PHP 8.4 and built in from PHP 8.5.
+# Match the PHP ZTS image's core extensions, ini locations and build interface.
+# Build bundled extensions in the same parallel make, keeping individual .so
+# files and conf.d entries. OPcache is built in from PHP 8.5.
 opcache=()
 if [[ "$PHP_MINOR" == 8.4 ]]; then
     opcache=(--enable-opcache=shared)
@@ -66,11 +67,26 @@ fi
     --enable-option-checking=fatal \
     --enable-zts \
     --enable-embed=shared \
+    --disable-cgi \
+    --disable-phpdbg \
     --disable-zend-signals \
     --with-pic \
     --with-mhash \
     --enable-mbstring \
     --enable-mysqlnd \
+    --with-mysqli=shared \
+    --with-pdo-mysql=shared \
+    --with-pgsql=shared \
+    --with-pdo-pgsql=shared \
+    --enable-bcmath=shared \
+    --enable-exif=shared \
+    --enable-ftp=shared \
+    --enable-gd=shared \
+    --with-avif --with-freetype --with-jpeg --with-webp --with-xpm \
+    --enable-intl=shared \
+    --enable-pcntl=shared \
+    --enable-sockets=shared \
+    --with-zip=shared \
     --with-password-argon2 \
     --with-sodium=shared \
     --with-pdo-sqlite=/usr \
@@ -80,8 +96,6 @@ fi
     --with-openssl \
     --with-readline \
     --with-zlib \
-    --enable-phpdbg \
-    --enable-phpdbg-readline \
     --with-pear \
     --with-libdir="lib/${multiarch}" \
     "${opcache[@]}"
@@ -94,7 +108,7 @@ mkdir -p "$PHP_INI_DIR/conf.d"
 cp php.ini-development php.ini-production "$PHP_INI_DIR/"
 install -D -m 0644 LICENSE /usr/local/share/licenses/php/LICENSE
 ldconfig
-docker-php-ext-enable sodium
+docker-php-ext-enable bcmath exif ftp gd intl mysqli pcntl pdo_mysql pdo_pgsql pgsql sockets sodium zip
 if [[ "$PHP_MINOR" == 8.4 ]]; then
     docker-php-ext-enable opcache
 fi
@@ -102,27 +116,3 @@ php -r 'exit(PHP_ZTS && PHP_VERSION === getenv("PHP_VERSION") && extension_loade
 rm -rf /tmp/pear /root/.pearrc
 cd /
 docker-php-source delete
-
-# Compute the runtime package set on this Debian suite/architecture, rather than
-# copying system libraries or hardcoding names that change with Debian's t64 ABI.
-# Detect any missing libraries here instead of producing an unusable image.
-mkdir -p /out
-{
-    ldd /usr/local/bin/php /usr/local/bin/phpdbg /usr/local/lib/libphp.so
-    find /usr/local/lib/php/extensions -type f -name '*.so' -exec ldd {} +
-} > /tmp/php-ldd
-if grep -q 'not found' /tmp/php-ldd; then
-    cat /tmp/php-ldd >&2
-    exit 1
-fi
-# Package-owner records begin with a package token ending in a colon;
-# Trixie usrmerge also emits human-readable diversion records that do not.
-awk '/=>/ && $3 ~ /^\// && $3 !~ /^\/usr\/local\// {
-    sub(/^\/(usr\/)?/, "", $3); print "*" $3
-}' /tmp/php-ldd \
-    | sort -u \
-    | xargs -r dpkg-query --search \
-    | awk 'sub(/:$/, "", $1) { print $1 }' \
-    | sort -u > /out/php-runtime-packages
-test -s /out/php-runtime-packages
-rm /tmp/php-ldd

@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-This repository builds the `ghcr.io/prvious/frankenphp` development and production images. `Dockerfile` defines the PHP and FrankenPHP source builds, binary/tool builders, and the shared `base`, `dev`, and `prod` stages. Source build scripts and release resolution live under `docker/`. `docker-bake.hcl` expands PHP versions and targets across `linux/amd64` and `linux/arm64`. Container behavior is configured by `.env`, `.zshrc`, and `.zshrc.prod`. Executable Laravel health checks live under `usr/local/bin/`. Image validation is centralized in `test.php`, while `.github/workflows/pipeline.yml` builds, tests, and publishes the matrix.
+This repository builds the `ghcr.io/prvious/frankenphp` development and production images. `Dockerfile` defines the PHP and FrankenPHP source builds, binary/tool builders, and the shared `base`, `dev`, and `prod` stages. Source build scripts and release resolution live under `docker/`. `docker-bake.hcl` expands PHP versions and targets across `linux/amd64` and `linux/arm64`. Runtime defaults live in `Dockerfile` and `usr/local/etc/php/conf.d/`. Executable Laravel health checks live under `usr/local/bin/`. Image validation is centralized in `test.php`, while `.github/workflows/pipeline.yml` builds, tests, and publishes the matrix.
 
 ## Build, Test, and Development Commands
 
@@ -10,7 +10,7 @@ This repository builds the `ghcr.io/prvious/frankenphp` development and producti
 - `docker buildx bake --print | bash docker/resolve-sources.sh > /tmp/frankenphp-sources.json` resolves the stable source versions for the matrix.
 - `docker buildx bake -f docker-bake.hcl -f /tmp/frankenphp-sources.json` builds all configured variants and architectures. See README for loading one target locally.
 - `bash .github/scripts/test-source-build.sh` tests source resolution and scheduled rebuild planning without a Docker daemon.
-- `docker run --rm -v "$PWD/test.php:/app/test.php" frankenphp:dev php /app/test.php dev` validates extensions, binaries, and pnpm configuration. Substitute the production image and `production` for that target.
+- `docker run --rm -v "$PWD/test.php:/app/test.php" frankenphp:dev php /app/test.php dev` validates extensions, binaries, media processing and the development pnpm configuration. Substitute the production image and `production` for that target.
 
 ## Coding Style & Naming Conventions
 
@@ -26,4 +26,4 @@ Prefer short, imperative Conventional Commit subjects such as `feat: add healthc
 
 ## Security & Configuration
 
-`.env` is copied into `/etc/profile.d/.env`; keep it limited to non-secret container defaults and aliases. Never commit registry tokens, credentials, or application secrets.
+Keep application `.env` files and user shell configuration outside the images. Never commit registry tokens, credentials, or application secrets.

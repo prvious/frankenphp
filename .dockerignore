@@ -6,6 +6,10 @@
 .vscode/
 .idea/
 
+# Keep local application settings out of the build context.
+.env
+.env.*
+
 # OS files
 .DS_Store
 Thumbs.db
