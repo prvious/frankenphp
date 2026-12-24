@@ -6,16 +6,15 @@
 # and every server running it then downloads them again. So the
 # production variants are rebuilt only when something under them changed:
 #
-#   - the PHP or FrankenPHP source release used by a variant,
-#   - a Debian or PostgreSQL package installed in a published image,
-#   - Node (its major line), pnpm (its major line) or svgo,
+#   - the PHP, FrankenPHP or FFmpeg source release used by a variant,
+#   - a package from Debian, PostgreSQL or Microsoft in a production image,
+#   - Node (its major line) or SVGO,
 #
 # and on Mondays regardless, which picks up what these checks cannot see: new
-# releases of the PHP extensions install-php-extensions builds, and Composer.
+# releases of PHP extensions built by install-php-extensions.
 #
-# Development variants are always rebuilt, to pick up the latest development
-# tools. Prints the variants to build as a JSON array on stdout, and the reasons
-# on stderr.
+# Development variants always refresh Composer, pnpm and development packages.
+# Print the selected variants as JSON on stdout and the reasons on stderr.
 #
 # Usage: plan-scheduled-build.sh <bake metadata JSON file>
 
@@ -30,7 +29,7 @@ dev_variants="$(jq -c 'map(select(endswith("-dev")))' <<< "${all_variants}")"
 
 # Reject unresolved metadata rather than accidentally shifting empty TSV fields.
 jq -e 'all(.target[] | select(.target == "prod");
-    [.args.PHP_VERSION, .args.FRANKENPHP_VERSION, .args.FRANKENPHP_REVISION]
+    [.args.PHP_VERSION, .args.FRANKENPHP_VERSION, .args.FRANKENPHP_REVISION, .args.FFMPEG_VERSION]
     | all(.[]; type == "string" and length > 0))' "$metadata" >/dev/null
 
 if [[ "$(date -u +%u)" == 1 ]]; then
@@ -47,22 +46,24 @@ source_versions() {
     docker buildx imagetools inspect --format '{{json .Image}}' "${ref%:*}@${digest}" \
         | jq -er '[.config.Labels["org.opencontainers.image.php.version"],
                     .config.Labels["org.opencontainers.image.frankenphp.version"],
-                    .config.Labels["org.opencontainers.image.frankenphp.revision"]]
+                    .config.Labels["org.opencontainers.image.frankenphp.revision"],
+                    .config.Labels["org.opencontainers.image.ffmpeg.version"]]
                    | if all(.[]; type == "string" and length > 0) then join(" ") else error("missing source labels") end'
 }
 
 # 1. Compare source versions resolved in prepare, not upstream image tags. A
 # missing/unreadable label (including pre-migration images) triggers a rebuild.
-while IFS=$'\t' read -r php frankenphp revision tag platforms; do
-    [[ -n "${php}" && -n "${frankenphp}" && -n "${revision}" ]] || exit 1
+while IFS=$'\t' read -r php frankenphp revision ffmpeg tag platforms; do
     for platform in ${platforms//,/ }; do
         if ! ours="$(source_versions "${tag}" "${platform}" 2>/dev/null)"; then
             reasons+=("${tag} (${platform}) has no readable source versions")
-        elif [[ "${ours}" != "${php} ${frankenphp} ${revision}" ]]; then
-            reasons+=("${tag} (${platform}) needs PHP ${php}, FrankenPHP ${frankenphp} (${revision})")
+        elif [[ "${ours}" != "${php} ${frankenphp} ${revision} ${ffmpeg}" ]]; then
+            reasons+=("${tag} (${platform}) needs PHP ${php}, FrankenPHP ${frankenphp} (${revision}), FFmpeg ${ffmpeg}")
         fi
     done
-done < <(jq -r '.target[] | select(.target == "prod") | [.args.PHP_VERSION, .args.FRANKENPHP_VERSION, .args.FRANKENPHP_REVISION, .tags[0], (.platforms | join(","))] | @tsv' "$metadata")
+done < <(jq -r '.target[] | select(.target == "prod") |
+    [.args.PHP_VERSION, .args.FRANKENPHP_VERSION, .args.FRANKENPHP_REVISION,
+     .args.FFMPEG_VERSION, .tags[0], (.platforms | join(","))] | @tsv' "$metadata")
 
 # 2. Package updates, checked in one published production image per Debian
 #    release: the package set is the same across PHP versions.
@@ -75,18 +76,16 @@ while IFS=$'\t' read -r os tag; do
     fi
 done < <(jq -r '[.target[] | select(.target == "prod") | {os: .args.DEBIAN_SUITE, tag: .tags[0]}] | unique_by(.os)[] | [.os, .tag] | @tsv' "$metadata")
 
-# 3. Node, pnpm and svgo, against the latest releases of the lines the
-#    Dockerfile installs.
+# 3. Only Node and SVGO ship in production.
 node_image="$(sed -nE 's/^FROM (node:[^ ]+) AS node-builder$/\1/p' "${dockerfile}")"
-pnpm_spec="$(grep -oE 'pnpm@[0-9]+' "${dockerfile}" | head -n 1)"
 sample_tag="$(jq -r 'first(.target[] | select(.target == "prod") | .tags[0])' "$metadata")"
 
-published="$(docker run --rm --quiet --entrypoint sh "${sample_tag}" -c 'node --version; pnpm --version; svgo --version')"
-latest="$(docker run --rm --quiet --pull always -e npm_config_update_notifier=false --entrypoint sh "${node_image}" -c \
-    "node --version; npm view ${pnpm_spec} version --json | node -e 'const v = JSON.parse(require(\"fs\").readFileSync(0)); console.log([].concat(v).pop())'; npm view svgo version")"
+published="$(docker run --rm --quiet --entrypoint sh "${sample_tag}" -ec 'node --version; svgo --version')"
+latest="$(docker run --rm --quiet --pull always -e npm_config_update_notifier=false --entrypoint sh "${node_image}" -ec \
+    'node --version; npm view svgo version')"
 
 if [[ "${published}" != "${latest}" ]]; then
-    reasons+=("Node, pnpm or svgo: published $(tr '\n' ' ' <<< "${published}")against latest $(tr '\n' ' ' <<< "${latest}")")
+    reasons+=("Node or SVGO: published $(tr '\n' ' ' <<< "${published}")against latest $(tr '\n' ' ' <<< "${latest}")")
 fi
 
 if [[ ${#reasons[@]} -gt 0 ]]; then

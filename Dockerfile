@@ -4,7 +4,7 @@ ARG GO_VERSION=1.27
 
 FROM golang:${GO_VERSION}-${DEBIAN_SUITE} AS go-toolchain
 
-# Common Debian base for the source build and the final runtime.
+# Compilers and PHP build helpers stay in the builder stages.
 FROM debian:${DEBIAN_SUITE}-slim AS php-build-base
 SHELL ["/bin/bash", "-exo", "pipefail", "-c"]
 ENV PHPIZE_DEPS="autoconf dpkg-dev file g++ gcc libc-dev make pkg-config re2c" \
@@ -13,8 +13,7 @@ ENV PHPIZE_DEPS="autoconf dpkg-dev file g++ gcc libc-dev make pkg-config re2c" \
     PHP_LDFLAGS="-Wl,-O1 -pie"
 ENV PHP_CPPFLAGS="${PHP_CFLAGS}"
 
-# Retain the PHP extension toolchain for existing downstream Dockerfiles;
-# prevent distro PHP packages from accidentally introducing a second PHP ABI.
+# Prevent distro PHP packages from introducing a second PHP ABI.
 RUN printf 'Package: php*\nPin: release *\nPin-Priority: -1\n' > /etc/apt/preferences.d/no-debian-php \
     && apt-get update \
     && apt-get install -y --no-install-recommends $PHPIZE_DEPS ca-certificates curl xz-utils \
@@ -27,13 +26,29 @@ ARG PHP_SHA256=""
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        gpg gpgv libargon2-dev libcurl4-openssl-dev libonig-dev \
-        libreadline-dev libsodium-dev libsqlite3-dev libssl-dev libxml2-dev zlib1g-dev \
+        gpg gpgv libargon2-dev libcurl4-openssl-dev libicu-dev libonig-dev libpq-dev \
+        libreadline-dev libsodium-dev libsqlite3-dev libssl-dev libxml2-dev libzip-dev zlib1g-dev \
+        libavif-dev libfreetype-dev libjpeg-dev libpng-dev libwebp-dev libxpm-dev \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --chmod=755 docker/php-helpers/docker-php-* /usr/local/bin/
 COPY docker/php-helpers/LICENSE /usr/local/share/licenses/docker-php-helpers/LICENSE
-RUN --mount=type=bind,source=docker/build-php.sh,target=/build-php.sh bash /build-php.sh
+RUN --mount=type=bind,source=docker/build-php.sh,target=/build-php.sh \
+    bash /build-php.sh
+
+# Independent of the PHP version and the daily runtime package refresh.
+FROM php-build-base AS ffmpeg-builder
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        gpg gpgv nasm libgnutls28-dev zlib1g-dev \
+        libaom-dev libdav1d-dev libtheora-dev libvpx-dev libwebp-dev libx264-dev \
+        libmp3lame-dev libopus-dev libvorbis-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG FFMPEG_VERSION=""
+RUN --mount=type=bind,source=docker/build-ffmpeg.sh,target=/build-ffmpeg.sh \
+    --mount=type=bind,source=docker/runtime-packages.sh,target=/runtime-packages.sh \
+    bash /build-ffmpeg.sh
 
 FROM php-builder AS frankenphp-builder
 ARG FRANKENPHP_VERSION=""
@@ -49,42 +64,150 @@ RUN --mount=type=bind,source=docker/build-frankenphp.sh,target=/build-frankenphp
     --mount=type=cache,target=/root/.cache/go-build \
     GOPATH=/go bash /build-frankenphp.sh
 
-FROM php-build-base AS frankenphp-base
+# Use the existing PHP build tree to compile PECL modules. Neither the
+# compiler nor the installer's optional programs enter the runtime.
+FROM php-builder AS php-extensions
+ARG EXTENSIONS_REFRESH
+RUN echo "${EXTENSIONS_REFRESH}" > /dev/null \
+    && curl --retry 3 -fsSL \
+        https://github.com/mlocati/docker-php-extension-installer/releases/latest/download/install-php-extensions \
+        -o /usr/local/bin/install-php-extensions \
+    && chmod 0755 /usr/local/bin/install-php-extensions \
+    && DEBIAN_FRONTEND=noninteractive install-php-extensions imagick imap pdo_sqlsrv sqlsrv
+
+RUN --mount=type=bind,source=docker/runtime-packages.sh,target=/runtime-packages.sh \
+    --mount=type=bind,source=docker/package-php.sh,target=/package-php.sh \
+    bash /package-php.sh
+
+FROM php-extensions AS dev-extensions
+RUN DEBIAN_FRONTEND=noninteractive install-php-extensions xdebug \
+    && mkdir /out/xdebug \
+    && cp --parents "$(php-config --extension-dir)/xdebug.so" "$PHP_INI_DIR"/conf.d/*xdebug*.ini /out/xdebug/
+
+# Node serves SSR and runs SVGO. Only development needs a package manager.
+FROM node:26-bookworm-slim AS node-builder
+ARG REFRESH
+
+FROM node-builder AS svgo-builder
+RUN echo "${REFRESH}" > /dev/null && npm install --global svgo
+
+FROM node-builder AS pnpm-builder
+RUN echo "${REFRESH}" > /dev/null && npm install --global pnpm@11
+
+FROM composer:2 AS composer-builder
+
+# Start with an empty runtime stage so no builder files survive in lower layers.
+FROM debian:${DEBIAN_SUITE}-slim AS base
+SHELL ["/bin/bash", "-exo", "pipefail", "-c"]
+
+ENV DEBIAN_FRONTEND=noninteractive
+ARG DEBIAN_SUITE
+ARG TARGETARCH
+
+# Revalidate package indexes on every update. The locked BuildKit cache is
+# shared across runtime stages for one suite and architecture, outside the image.
+RUN --mount=type=cache,id=frankenphp-apt-${DEBIAN_SUITE}-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
+    printf 'Package: php*\nPin: release *\nPin-Priority: -1\n' > /etc/apt/preferences.d/no-debian-php \
+    && apt-get update --error-on=any \
+    && apt-get install -y --no-install-recommends ca-certificates curl
+
+# Load the SQL Server driver from the same repository as the extension build.
+COPY --link --from=php-extensions /etc/apt/sources.list.d/mssql-release.list /etc/apt/sources.list.d/
+COPY --link --from=php-extensions /usr/share/keyrings/microsoft-prod.gpg /usr/share/keyrings/
+
+# PGDG supplies both the PostgreSQL client and PHP's libpq. Fontconfig
+# requires a font package, but our media jobs use no bundled font files.
+RUN --mount=type=cache,id=frankenphp-apt-${DEBIAN_SUITE}-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
+    --mount=type=bind,from=php-extensions,source=/out/php-runtime-packages,target=/php-runtime-packages \
+    --mount=type=bind,from=ffmpeg-builder,source=/out/ffmpeg-runtime-packages,target=/ffmpeg-runtime-packages \
+    . /etc/os-release \
+    && install -d -m 0755 /etc/apt/keyrings \
+    && curl --retry 3 -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /etc/apt/keyrings/postgresql.asc \
+    && echo "0144068502a1eddd2a0280ede10ef607d1ec592ce819940991203941564e8e76  /etc/apt/keyrings/postgresql.asc" | sha256sum -c - \
+    && echo "deb [signed-by=/etc/apt/keyrings/postgresql.asc] http://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update --error-on=any \
+    && sort -u /php-runtime-packages /ffmpeg-runtime-packages \
+        | ACCEPT_EULA=Y xargs -r apt-get install -y --no-install-recommends \
+            -o Dpkg::Options::="--path-exclude=/usr/share/fonts/*" \
+            default-mysql-client \
+            gifsicle \
+            jpegoptim \
+            libatomic1 \
+            libavif-bin \
+            libbrotli1 \
+            libcap2-bin \
+            libpq5 \
+            libstdc++6 \
+            msodbcsql18 \
+            optipng \
+            pngquant \
+            postgresql-client-17 \
+            procps \
+            supervisor \
+    && apt-get clean \
+    && rm -rf /usr/share/doc/* /usr/share/man/*
+
 ARG PHP_VERSION
-ARG PHP_SHA256
 ARG FRANKENPHP_VERSION
 ARG FRANKENPHP_REVISION
+ARG FFMPEG_VERSION
+
+LABEL maintainer="Clovis Muneza" \
+    org.opencontainers.image.source="https://github.com/prvious/frankenphp" \
+    org.opencontainers.image.php.version="${PHP_VERSION}" \
+    org.opencontainers.image.frankenphp.version="${FRANKENPHP_VERSION}" \
+    org.opencontainers.image.frankenphp.revision="${FRANKENPHP_REVISION}" \
+    org.opencontainers.image.ffmpeg.version="${FFMPEG_VERSION}"
+
 ENV PHP_VERSION="${PHP_VERSION}" \
-    PHP_URL="https://www.php.net/distributions/php-${PHP_VERSION}.tar.xz" \
-    PHP_ASC_URL="https://www.php.net/distributions/php-${PHP_VERSION}.tar.xz.asc" \
-    PHP_SHA256="${PHP_SHA256}" \
+    PHP_INI_DIR=/usr/local/etc/php \
     FRANKENPHP_VERSION="${FRANKENPHP_VERSION}" \
     GODEBUG=cgocheck=0 \
     XDG_CONFIG_HOME=/config \
-    XDG_DATA_HOME=/data
+    XDG_DATA_HOME=/data \
+    SERVER_NAME=:80 \
+    TZ=UTC
 
-LABEL org.opencontainers.image.php.version="${PHP_VERSION}" \
-    org.opencontainers.image.frankenphp.version="${FRANKENPHP_VERSION}" \
-    org.opencontainers.image.frankenphp.revision="${FRANKENPHP_REVISION}"
-
-RUN --mount=type=bind,from=php-builder,source=/out/php-runtime-packages,target=/php-runtime-packages \
-    apt-get update \
-    && xargs -r apt-get install -y --no-install-recommends libbrotli1 libcap2-bin libstdc++6 mailcap < /php-runtime-packages \
-    && rm -rf /var/lib/apt/lists/* \
-    && install -d -m 1777 -o www-data -g www-data /var/www/html \
-    && mkdir -p /config/caddy /data/caddy
-
-COPY --link --from=php-builder /usr/local/ /usr/local/
-COPY --link --from=php-builder /usr/src/php.tar.xz /usr/src/php.tar.xz
+COPY --link --from=php-extensions /out/php/ /
 COPY --link --chmod=755 docker/docker-php-entrypoint /usr/local/bin/docker-php-entrypoint
 
-# Copy and set the capability in one layer so the binary is not duplicated.
+# Grant the bind capability in the same layer as the server binary.
 RUN --mount=type=bind,from=frankenphp-builder,source=/out/frankenphp,target=/frankenphp-build \
     cp -a /frankenphp-build/. / \
     && ldconfig \
-    && setcap cap_net_bind_service=+ep /usr/local/bin/frankenphp \
+    && setcap cap_net_bind_service=+ep /usr/local/bin/frankenphp
+
+# Spatie Media Library expects /usr/bin/ffmpeg and /usr/bin/ffprobe.
+COPY --link --from=ffmpeg-builder /out/ffmpeg/ /
+
+# Install the compiled artifacts before changing the daily cache key.
+# A package refresh can then reuse their layers even if the builder trees
+# have already been evicted.
+ARG REFRESH
+RUN --mount=type=cache,id=frankenphp-apt-${DEBIAN_SUITE}-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
+    echo "${REFRESH}" > /dev/null \
+    && apt-get update --error-on=any \
+    && ACCEPT_EULA=Y apt-get upgrade -y --with-new-pkgs --no-install-recommends \
+        -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" \
+        -o Dpkg::Options::="--path-exclude=/usr/share/fonts/*" \
+    && apt-get clean \
     && php --version \
     && frankenphp version
+
+COPY --link --chmod=755 ./usr/local/bin/* /usr/local/bin/
+COPY --link --from=node-builder /usr/local/bin/node /usr/local/bin/node
+COPY --link --from=svgo-builder /usr/local/lib/node_modules/svgo /usr/local/lib/node_modules/svgo
+
+ARG WWWGROUP=1000
+ARG WWWUSER=1000
+ARG USER=deploy
+
+RUN ln -s ../lib/node_modules/svgo/bin/svgo.js /usr/local/bin/svgo \
+    && groupadd --non-unique -g "${WWWGROUP}" "${USER}" \
+    && useradd -m --no-user-group -o -g "${WWWGROUP}" -u "${WWWUSER}" -s /bin/bash "${USER}" \
+    && install -d -o "${USER}" -g "${USER}" "/home/${USER}/.config" "/home/${USER}/.config/psysh" \
+        /data /data/caddy /config /config/caddy \
+    && chown -R "${USER}:${USER}" /app
 
 WORKDIR /app
 EXPOSE 80 443 443/udp 2019
@@ -92,223 +215,22 @@ HEALTHCHECK CMD curl -fsS http://localhost:2019/metrics || exit 1
 ENTRYPOINT ["docker-php-entrypoint"]
 CMD ["--config", "/etc/frankenphp/Caddyfile", "--adapter", "caddyfile"]
 
-#---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-# BUILDER STAGES: Follow supported major release channels
-#---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-
-FROM node:26-bookworm-slim AS node-builder
-
-ARG REFRESH
-
-RUN echo "${REFRESH}" > /dev/null \
-    && npm install --global pnpm@11 svgo
-
-FROM composer:2 AS composer-builder
-
-#---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-# BASE STAGE: FrankenPHP base with minimal dependencies
-#---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-
-FROM frankenphp-base AS base
-
-SHELL [ "/bin/bash", "-l", "-exo", "pipefail", "-c" ]
-
-LABEL maintainer="Clovis Muneza"
-LABEL org.opencontainers.image.source="https://github.com/prvious/frankenphp"
-
-ARG WWWGROUP=1000
-ARG WWWUSER=1000
-ARG USER=deploy
-ARG REFRESH
-
-ENV TZ=UTC
-ENV SERVER_NAME=:80
-ENV DEBIAN_FRONTEND=noninteractive
-ENV pnpm_config_store_dir=/home/${USER}/.pnpm-store
-
-# Install shared runtime packages and image tools from the target Debian suite.
-# A refresh also upgrades all existing runtime packages from the configured repositories.
-RUN echo "${REFRESH}" > /dev/null \
-    && apt-get update \
-    && apt-get upgrade -y --no-install-recommends \
-        -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" \
-    && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        curl \
-        ffmpeg \
-        gifsicle \
-        git \
-        jpegoptim \
-        libatomic1 \
-        libavif-bin \
-        optipng \
-        pngquant \
-        procps \
-        supervisor \
-        unzip \
-        zsh \
-    && . /etc/os-release \
-    && install -d -m 0755 /etc/apt/keyrings \
-    && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /etc/apt/keyrings/postgresql.asc \
-    && echo "0144068502a1eddd2a0280ede10ef607d1ec592ce819940991203941564e8e76  /etc/apt/keyrings/postgresql.asc" | sha256sum -c - \
-    && echo "deb [signed-by=/etc/apt/keyrings/postgresql.asc] http://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends \
-        postgresql-client-17 \
-        default-mysql-client \
-    && echo 'source /etc/profile.d/.env' >> /etc/bash.bashrc \
-    && apt-get clean \
-    && rm -rf \
-        /usr/share/doc/* \
-        /usr/share/man/* \
-        /var/lib/apt/lists/*
-
-# Keep the existing extension installer, independently of any upstream PHP image.
-RUN curl --retry 3 -fsSL \
-        https://github.com/mlocati/docker-php-extension-installer/releases/latest/download/install-php-extensions \
-        -o /usr/local/bin/install-php-extensions \
-    && chmod 0755 /usr/local/bin/install-php-extensions \
-    && install-php-extensions \
-        mysqli \
-        pdo_mysql \
-        pgsql \
-        pdo_pgsql \
-        bcmath \
-        gd \
-        imagick \
-        imap \
-        pcntl \
-        zip \
-        intl \
-        exif \
-        ftp \
-        xml \
-        pdo_sqlsrv \
-        sqlsrv \
-        sockets
-
-# Copy runtime configuration and major-channel artifacts after the expensive package layers.
-# --link makes each layer independent of the ones below it, so a refresh of the
-# package layers keeps these (Node alone is 51 MB compressed) and nodes that run
-# the image need not pull them again.
-COPY --link ./.env /etc/profile.d/.env
-COPY --link --chown=0:0 --chmod=755 ./usr/local/bin/* /usr/local/bin/
-COPY --link --from=composer-builder --chown=0:0 --chmod=755 /usr/bin/composer /usr/bin/composer
-COPY --link --from=node-builder --chown=0:0 --chmod=755 /usr/local/bin/node /usr/local/bin/node
-COPY --link --from=node-builder --chown=0:0 /usr/local/lib/node_modules/pnpm /usr/local/lib/node_modules/pnpm
-COPY --link --from=node-builder --chown=0:0 /usr/local/lib/node_modules/svgo /usr/local/lib/node_modules/svgo
-
-# User creation and permissions. frankenphp-base already grants the binary
-# cap_net_bind_service to serve port 80 as the runtime user.
-RUN ln -s ../lib/node_modules/pnpm/bin/pnpm.mjs /usr/local/bin/pnpm \
-    && ln -s ../lib/node_modules/pnpm/bin/pnpx.mjs /usr/local/bin/pnpx \
-    && ln -s ../lib/node_modules/svgo/bin/svgo.js /usr/local/bin/svgo \
-    && groupadd --non-unique -g "${WWWGROUP}" "${USER}" \
-    && useradd -m --no-user-group -o -g "${WWWGROUP}" -u "${WWWUSER}" -s /bin/zsh "${USER}" \
-    && mkdir -p \
-        "/home/${USER}/.config/psysh" \
-        "/home/${USER}/.local/bin" \
-        "/home/${USER}/.pnpm-store" \
-        /app \
-        /data/opencode \
-        /config/opencode \
-    && chown -R "${USER}:${USER}" \
-        "/home/${USER}" \
-        /app \
-        /data/caddy \
-        /data/opencode \
-        /config/caddy \
-        /config/opencode
-
-#---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-# DEV STAGE
-#---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-
 FROM base AS dev
 
-ARG REFRESH
-ARG TARGETARCH
-ARG ZOXIDE_VERSION
-ARG STARSHIP_VERSION=latest
-ARG OPENCODE_VERSION
-
-# Install current development tools through their supported release channels
-RUN echo "${REFRESH}" > /dev/null \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends \
-        gnupg \
-        htop \
-        nano \
-    && install -d -m 0755 /etc/apt/keyrings \
-    && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg \
-    && chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
-    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/github-cli.list \
-    && curl -fsSL https://raw.githubusercontent.com/eza-community/eza/main/deb.asc \
-        | gpg --dearmor -o /etc/apt/keyrings/eza.gpg \
-    && echo "deb [signed-by=/etc/apt/keyrings/eza.gpg] http://deb.gierens.de stable main" > /etc/apt/sources.list.d/eza.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends \
-        eza \
-        gh \
-    && git clone --depth 1 https://github.com/junegunn/fzf.git /tmp/fzf \
-    && /tmp/fzf/install --bin \
-    && install -m 0755 /tmp/fzf/bin/fzf /usr/local/bin/fzf \
-    && curl -fsSL https://raw.githubusercontent.com/starship/starship/master/install/install.sh \
-        | sh -s -- --yes --bin-dir /usr/local/bin --version "${STARSHIP_VERSION}" \
-    && case "${TARGETARCH}" in \
-        amd64) OPENCODE_ARCH="x64"; ZOXIDE_ARCH="x86_64" ;; \
-        arm64) OPENCODE_ARCH="arm64"; ZOXIDE_ARCH="aarch64" ;; \
-        *) echo "Unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
-    esac \
-    && if [ -n "${ZOXIDE_VERSION}" ]; then \
-        mkdir -p /tmp/zoxide /usr/local/share/man/man1 \
-        && curl -fsSL "https://github.com/ajeetdsouza/zoxide/releases/download/${ZOXIDE_VERSION}/zoxide-${ZOXIDE_VERSION#v}-${ZOXIDE_ARCH}-unknown-linux-musl.tar.gz" \
-            | tar -xz -C /tmp/zoxide \
-        && install -m 0755 /tmp/zoxide/zoxide /usr/local/bin/zoxide \
-        && cp /tmp/zoxide/man/man1/* /usr/local/share/man/man1/ \
-        && rm -rf /tmp/zoxide; \
-    else \
-        curl -fsSL https://raw.githubusercontent.com/ajeetdsouza/zoxide/main/install.sh \
-            | sh -s -- --bin-dir /usr/local/bin --man-dir /usr/local/share/man; \
-    fi \
-    && if [ -n "${OPENCODE_VERSION}" ]; then \
-        OPENCODE_RELEASE="download/${OPENCODE_VERSION}"; \
-    else \
-        OPENCODE_RELEASE="latest/download"; \
-    fi \
-    && curl -fsSL "https://github.com/anomalyco/opencode/releases/${OPENCODE_RELEASE}/opencode-linux-${OPENCODE_ARCH}.tar.gz" \
-        | tar -xz -C /usr/local/bin \
+ENV pnpm_config_store_dir=/home/${USER}/.pnpm-store
+RUN --mount=type=cache,id=frankenphp-apt-${DEBIAN_SUITE}-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
+    apt-get update --error-on=any \
+    && apt-get install -y --no-install-recommends git unzip \
     && apt-get clean \
-    && rm -rf /tmp/fzf /var/lib/apt/lists/*
+    && cp "$PHP_INI_DIR/php.ini-development" "$PHP_INI_DIR/php.ini" \
+    && install -d -o "${USER}" -g "${USER}" "$pnpm_config_store_dir" \
+    && ln -s ../lib/node_modules/pnpm/bin/pnpm.mjs /usr/local/bin/pnpm \
+    && ln -s ../lib/node_modules/pnpm/bin/pnpx.mjs /usr/local/bin/pnpx
 
-# Development PHP extensions
-RUN install-php-extensions xdebug \
-    && cp "$PHP_INI_DIR/php.ini-development" "$PHP_INI_DIR/php.ini"
-
-# Copy development shell configuration
-COPY --chown=${USER}:${USER} ./.zshrc /home/${USER}/.zshrc
-
-# Switch to the runtime user and install the development shell plugins
+COPY --link --from=dev-extensions /out/xdebug/ /
+COPY --link --from=composer-builder --chmod=755 /usr/bin/composer /usr/bin/composer
+COPY --link --from=pnpm-builder /usr/local/lib/node_modules/pnpm /usr/local/lib/node_modules/pnpm
 USER ${USER}
-
-RUN git clone --depth 1 https://github.com/ohmyzsh/ohmyzsh.git "/home/${USER}/.oh-my-zsh" \
-    && git clone --depth 1 https://github.com/zsh-users/zsh-autosuggestions.git "/home/${USER}/.oh-my-zsh/custom/plugins/zsh-autosuggestions" \
-    && git clone --depth 1 https://github.com/Aloxaf/fzf-tab.git "/home/${USER}/.oh-my-zsh/custom/plugins/fzf-tab" \
-    && git clone --depth 1 https://github.com/zdharma-continuum/fast-syntax-highlighting.git "/home/${USER}/.oh-my-zsh/custom/plugins/fast-syntax-highlighting" \
-    && starship preset no-nerd-font -o "/home/${USER}/.config/starship.toml" \
-    && zsh -i -c 'exit 0' \
-    && gh --version \
-    && eza --version \
-    && fzf --version \
-    && opencode --version \
-    && starship --version \
-    && zoxide --version
-
-WORKDIR /app
-
-#---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-# PROD STAGE
-#---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 FROM base AS prod
 
@@ -330,12 +252,4 @@ RUN cp "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini"
 
 COPY --link ./usr/local/etc/php/conf.d/10-production.ini /usr/local/etc/php/conf.d/10-production.ini
 
-# Copy production zshrc
-COPY --chown=${USER}:${USER} ./.zshrc.prod /home/${USER}/.zshrc
-
-# Switch to the runtime user and validate the plain production shell
 USER ${USER}
-
-RUN zsh -i -c 'exit 0'
-
-WORKDIR /app

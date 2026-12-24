@@ -22,6 +22,11 @@ variable "REFRESH" {
     default = ""
 }
 
+variable "EXTENSIONS_REFRESH" {
+    description = "Refresh PHP extensions independently of runtime packages."
+    default = REFRESH
+}
+
 function "tag" {
     params = [name, os, variant]
     result = "${IMAGE_NAME}:${name}${os == "trixie" ? "" : "-${os}"}${variant == "dev" ? "-dev" : ""}"
@@ -56,10 +61,11 @@ target "default" {
         PHP_MINOR = php_version
         DEBIAN_SUITE = os
         REFRESH = REFRESH
+        EXTENSIONS_REFRESH = EXTENSIONS_REFRESH
     }
 
     labels = {
-        "org.opencontainers.image.description" = variant == "dev" ? "FrankenPHP Docker images (${os}) with supervisor, Node.js 26, pnpm, sqlsrv, Xdebug, and development tools." : "FrankenPHP Docker images (${os}) with supervisor, Node.js 26, pnpm, sqlsrv, and image tools."
+        "org.opencontainers.image.description" = variant == "dev" ? "FrankenPHP Docker images (${os}) with Supervisor, Node.js 26, SQL clients, media tools, Xdebug, Composer, pnpm and Git." : "FrankenPHP Docker images (${os}) with Supervisor, Node.js 26, SQL clients and media tools."
         "org.opencontainers.image.created" = "${timestamp()}"
         "org.opencontainers.image.version" = variant == "dev" ? "${php_version}-${os}-dev" : "${php_version}-${os}"
         "org.opencontainers.image.revision" = SHA

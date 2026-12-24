@@ -31,36 +31,21 @@ jobs:
         runs-on: ubuntu-24.04
         outputs:
             variants: ${{ steps.plan.outputs.variants || steps.matrix.outputs.variants }}
+            batches: ${{ steps.batch.outputs.batches }}
+            extension_week: ${{ steps.batch.outputs.week }}
             platforms: ${{ steps.matrix.outputs.platforms }}
             metadata: ${{ steps.matrix.outputs.metadata }}
-            zoxide_version: ${{ steps.releases.outputs.zoxide_version }}
-            starship_version: ${{ steps.releases.outputs.starship_version }}
-            opencode_version: ${{ steps.releases.outputs.opencode_version }}
 
         steps:
             - uses: actions/checkout@v4
 
-            - name: Test source resolution and rebuild planning
+            - name: Test source resolution, rebuild planning and digest validation
               run: bash .github/scripts/test-source-build.sh
-
-            - name: Resolve latest development tool releases
-              id: releases
-              env:
-                  GH_TOKEN: ${{ github.token }}
-              run: |
-                  zoxide_version="$(gh api repos/ajeetdsouza/zoxide/releases/latest --jq '.tag_name')"
-                  starship_version="$(gh api repos/starship/starship/releases/latest --jq '.tag_name')"
-                  opencode_version="$(gh api repos/anomalyco/opencode/releases/latest --jq '.tag_name')"
-                  {
-                    echo "zoxide_version=${zoxide_version}"
-                    echo "starship_version=${starship_version}"
-                    echo "opencode_version=${opencode_version}"
-                  } >> "${GITHUB_OUTPUT}"
 
             - name: Set up Docker Buildx
               uses: docker/setup-buildx-action@v3
 
-            - name: Resolve PHP and FrankenPHP source releases
+            - name: Resolve PHP, FrankenPHP and FFmpeg source releases
               env:
                   GH_TOKEN: ${{ github.token }}
               run: |
@@ -88,7 +73,7 @@ jobs:
 
             # A scheduled build republishes the production variants only when
             # something under them changed (see the script), so servers do not
-            # pull a new 300 MB of layers every day. If the plan itself fails,
+            # pull unchanged dependencies every day. If the plan itself fails,
             # every variant is rebuilt, as before.
             - name: Plan the scheduled build
               id: plan
@@ -110,24 +95,33 @@ jobs:
 
                   echo "variants=${variants}" >> "${GITHUB_OUTPUT}"
 
-    build:
-        runs-on: ${{ startsWith(matrix.platform, 'linux/arm') && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-        needs:
-            - prepare
-        permissions:
-            contents: read
-            packages: write
-        strategy:
+            - name: Group selected variants by PHP version and Debian suite
+              id: batch
+              env:
+                  VARIANTS: ${{ steps.plan.outputs.variants || steps.matrix.outputs.variants }}
+              run: |
+                  batches="$(jq -cef .github/scripts/build-batches.jq <<< "$VARIANTS")"
+                  echo "batches=$batches" >> "$GITHUB_OUTPUT"
+                  echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+    # PRs build and test on one runner with read-only permissions. Release
+    # builds use the same Bake settings but export only to GHCR by digest.
+    pull-request:
+        if: github.event_name == 'pull_request'
+        name: Build and test ${{ matrix.batch.name }} on ${{ matrix.platform }}
+        runs-on: &native ${{ startsWith(matrix.platform, 'linux/arm') && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+        needs: prepare
+        strategy: &batches
             fail-fast: false
             matrix:
-                variant: ${{ fromJson(needs.prepare.outputs.variants) }}
+                batch: ${{ fromJson(needs.prepare.outputs.batches) }}
                 platform: ${{ fromJson(needs.prepare.outputs.platforms) }}
-        steps:
+        steps: &build-steps
             - name: Prepare
               id: prepare
-              run: |
-                  platform=${{ matrix.platform }}
-                  echo "sanitized_platform=${platform//\//-}" >> "${GITHUB_OUTPUT}"
+              env:
+                  PLATFORM: ${{ matrix.platform }}
+              run: echo "sanitized_platform=${PLATFORM//\//-}" >> "$GITHUB_OUTPUT"
 
             - name: Checkout repository
               uses: actions/checkout@v4
@@ -151,10 +145,9 @@ jobs:
                   name: source-versions
                   path: ${{ runner.temp }}
 
-            - name: Create tarball directory
-              run: mkdir -p /tmp/images
-
-            # Retry transient network failures fetching PECL, apt, or GitHub downloads.
+            # Dev is always selected. Its cache includes the shared build
+            # stages, so only that target writes to each platform's scope.
+            # Retry transient network failures from package and source repositories.
             - name: Build
               id: build
               continue-on-error: true
@@ -165,26 +158,15 @@ jobs:
                       docker-bake.hcl
                       ${{ runner.temp }}/sources.json
                   push: ${{ github.event_name != 'pull_request' }}
-                  targets: runner-${{ matrix.variant }}
+                  targets: ${{ join(matrix.batch.targets, ',') }}
                   set: |
-                      *.args.ZOXIDE_VERSION=${{ needs.prepare.outputs.zoxide_version }}
-                      *.args.STARSHIP_VERSION=${{ needs.prepare.outputs.starship_version }}
-                      *.args.OPENCODE_VERSION=${{ needs.prepare.outputs.opencode_version }}
+                      *.args.EXTENSIONS_REFRESH=${{ github.event_name == 'workflow_dispatch' && github.run_id || needs.prepare.outputs.extension_week }}
                       *.tags=
                       *.platform=${{ matrix.platform }}
-                      *.cache-from=type=gha,scope=${{ matrix.variant }}-${{ github.ref }}-${{ matrix.platform }}
-                      *.cache-from=type=gha,scope=${{ matrix.variant }}-${{ github.ref }}
-                      *.cache-from=type=gha,scope=${{ matrix.variant }}-refs/heads/main-${{ matrix.platform }}
-                      *.cache-from=type=gha,scope=${{ matrix.variant }}-refs/heads/main
-                      *.cache-from=type=gha,scope=${{ matrix.variant }}-${{ matrix.platform }}
-                      *.cache-from=type=gha,scope=${{ matrix.variant }}
-                      *.cache-from=type=gha,scope=base-${{ matrix.platform }}
-                      *.cache-from=type=gha,scope=base
-                      *.cache-to=type=gha,scope=${{ matrix.variant }}-${{ github.ref }}-${{ matrix.platform }},mode=max,ignore-error=true
-                      *.cache-to=type=gha,scope=${{ matrix.variant }}-${{ github.ref }},mode=max,ignore-error=true
-                      *.cache-to=type=gha,scope=base-${{ matrix.platform }},mode=max,ignore-error=true
-                      *.cache-to=type=gha,scope=base,mode=max,ignore-error=true
-                      *.output=type=docker,name=frankenphp:test,dest=/tmp/images/runner-${{ matrix.variant }}-${{ steps.prepare.outputs.sanitized_platform }}.tar
+                      *.cache-from=type=gha,scope=${{ matrix.batch.name }}-${{ steps.prepare.outputs.sanitized_platform }}
+                      ${{ github.event_name != 'pull_request' && format('runner-*-dev.cache-to=type=gha,scope={0}-{1},mode=max,ignore-error=true', matrix.batch.name, steps.prepare.outputs.sanitized_platform) || '' }}
+                      ${{ github.event_name == 'pull_request' && 'runner-*-dev.output=type=docker,name=frankenphp:test-dev' || '' }}
+                      ${{ github.event_name == 'pull_request' && 'runner-*-prod.output=type=docker,name=frankenphp:test-prod' || '' }}
                       ${{ github.event_name != 'pull_request' && format('*.output=type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE_NAME) || '' }}
 
             - name: Retry build
@@ -193,87 +175,92 @@ jobs:
               uses: docker/bake-action@v6
               with: *bake
 
-            - name: Upload image artifact
-              uses: actions/upload-artifact@v4
-              with:
-                  name: image-runner-${{ matrix.variant }}-${{ steps.prepare.outputs.sanitized_platform }}
-                  path: /tmp/images/runner-${{ matrix.variant }}-${{ steps.prepare.outputs.sanitized_platform }}.tar
-                  if-no-files-found: error
-                  compression-level: 0
-                  retention-days: 1
-
-            - # Workaround for https://github.com/actions/runner/pull/2477#issuecomment-1501003600
-              name: Export metadata
-              if: github.event_name != 'pull_request'
-              run: |
-                  mkdir -p /tmp/metadata/runner
-                  runnerDigest=$(jq -r '."runner-${{ matrix.variant }}"."containerimage.digest"' <<< "${METADATA}")
-                  touch "/tmp/metadata/runner/${runnerDigest#sha256:}"
+            - name: Test local images
+              if: github.event_name == 'pull_request'
               env:
-                  METADATA: ${{ steps.build-retry.outputs.metadata || steps.build.outputs.metadata }}
-
-            - name: Upload runner metadata
-              if: github.event_name != 'pull_request'
-              uses: actions/upload-artifact@v4
-              with:
-                  name: metadata-runner-${{ matrix.variant }}-${{ steps.prepare.outputs.sanitized_platform }}
-                  path: /tmp/metadata/runner/*
-                  if-no-files-found: error
-                  retention-days: 1
-
-    test:
-        runs-on: ${{ startsWith(matrix.platform, 'linux/arm') && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-        needs:
-            - prepare
-            - build
-        strategy:
-            fail-fast: false
-            matrix:
-                variant: ${{ fromJson(needs.prepare.outputs.variants) }}
-                platform: ${{ fromJson(needs.prepare.outputs.platforms) }}
-        steps:
-            - name: Prepare
-              id: prepare
-              run: |
-                  platform=${{ matrix.platform }}
-                  echo "sanitized_platform=${platform//\//-}" >> "${GITHUB_OUTPUT}"
-
-            - name: Checkout repository
-              uses: actions/checkout@v4
-
-            - name: Download built image
-              uses: actions/download-artifact@v4
-              with:
-                  name: image-runner-${{ matrix.variant }}-${{ steps.prepare.outputs.sanitized_platform }}
-                  path: /tmp/images
-
-            - name: Load image from tarball
-              run: docker load --input "/tmp/images/runner-${{ matrix.variant }}-${{ steps.prepare.outputs.sanitized_platform }}.tar"
-
-            - name: Test image environment
-              env:
+                  TARGETS: ${{ toJson(matrix.batch.targets) }}
+                  PLATFORM: ${{ matrix.platform }}
                   METADATA: ${{ needs.prepare.outputs.metadata }}
-                  TARGET: runner-${{ matrix.variant }}
-              run: |
-                  # Get the built image name
-                  case "${{ matrix.variant }}" in
-                      *-dev) ENV_TYPE="dev" ;;
-                      *) ENV_TYPE="production" ;;
-                  esac
+              run: bash .github/scripts/test-images.sh local
 
-                  echo "🧪 Testing ${ENV_TYPE} environment"
-                  php_version="$(jq -er --arg target "${TARGET}" '.target[$target].args.PHP_VERSION' <<< "${METADATA}")"
-                  frankenphp_version="$(jq -er --arg target "${TARGET}" '.target[$target].args.FRANKENPHP_VERSION' <<< "${METADATA}")"
-                  docker run --rm -v "$PWD/test.php:/test.php:ro" -e FORCE_COLOR=1 \
-                    -e EXPECTED_PHP_VERSION="${php_version}" -e EXPECTED_FRANKENPHP_VERSION="${frankenphp_version}" \
-                    frankenphp:test php /test.php "${ENV_TYPE}"
+            - name: Record the published digests for this batch
+              if: github.event_name != 'pull_request'
+              env:
+                  TARGETS: ${{ toJson(matrix.batch.targets) }}
+                  PLATFORM: ${{ matrix.platform }}
+                  METADATA: ${{ steps.build-retry.outputs.metadata || steps.build.outputs.metadata }}
+              run: |
+                  jq -e --argjson targets "$TARGETS" --arg platform "$PLATFORM" '
+                      [ $targets[] as $target | {
+                          target: $target, platform: $platform,
+                          digest: .[$target]["containerimage.digest"]
+                      } ]
+                  ' <<< "$METADATA" > "$RUNNER_TEMP/digests.json"
+
+            - name: Upload image digests
+              if: github.event_name != 'pull_request'
+              uses: actions/upload-artifact@v4
+              with:
+                  name: metadata-runner-${{ matrix.batch.name }}-${{ steps.prepare.outputs.sanitized_platform }}
+                  path: ${{ runner.temp }}/digests.json
+                  if-no-files-found: error
+                  retention-days: 1
+
+    build:
+        if: github.event_name != 'pull_request'
+        name: Build ${{ matrix.batch.name }} on ${{ matrix.platform }}
+        runs-on: *native
+        needs: prepare
+        permissions:
+            contents: read
+            packages: write
+        strategy: *batches
+        steps: *build-steps
+
+    digests:
+        runs-on: ubuntu-24.04
+        needs: [prepare, build]
+        outputs:
+            images: ${{ steps.collect.outputs.images }}
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: actions/download-artifact@v4
+              with:
+                  pattern: metadata-runner-*
+                  path: ${{ runner.temp }}/metadata
+
+            - name: Validate the complete set before testing or tagging
+              id: collect
+              env:
+                  VARIANTS: ${{ needs.prepare.outputs.variants }}
+                  PLATFORMS: ${{ needs.prepare.outputs.platforms }}
+              run: |
+                  set -euo pipefail
+                  images="$(jq -ces --argjson variants "$VARIANTS" --argjson platforms "$PLATFORMS" \
+                      -f .github/scripts/collect-digests.jq "$RUNNER_TEMP"/metadata/*/digests.json)"
+                  echo "images=$images" >> "$GITHUB_OUTPUT"
+
+    # Pull the public, untagged digests on fresh runners without package write access.
+    test:
+        name: Test ${{ matrix.batch.name }} on ${{ matrix.platform }} by digest
+        runs-on: *native
+        needs: [prepare, digests]
+        strategy: *batches
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Test published images
+              env:
+                  TARGETS: ${{ toJson(matrix.batch.targets) }}
+                  PLATFORM: ${{ matrix.platform }}
+                  METADATA: ${{ needs.prepare.outputs.metadata }}
+                  DIGESTS: ${{ needs.digests.outputs.images }}
+              run: bash .github/scripts/test-images.sh registry
 
     push:
         runs-on: ubuntu-24.04
-        needs:
-            - prepare
-            - build
-            - test
+        needs: [prepare, digests, test]
         if: github.event_name != 'pull_request'
         permissions:
             contents: read
@@ -283,13 +270,6 @@ jobs:
             matrix:
                 variant: ${{ fromJson(needs.prepare.outputs.variants) }}
         steps:
-            - name: Download metadata
-              uses: actions/download-artifact@v4
-              with:
-                  pattern: metadata-runner-${{ matrix.variant }}-*
-                  path: /tmp/metadata
-                  merge-multiple: true
-
             - name: Set up Docker Buildx
               uses: docker/setup-buildx-action@v3
 
@@ -300,19 +280,17 @@ jobs:
                   username: ${{ github.actor }}
                   password: ${{ secrets.GITHUB_TOKEN }}
 
-            - name: Create manifest list and push
-              working-directory: /tmp/metadata
-              run: |
-                  set -x
-                  # shellcheck disable=SC2046,SC2086
-                  docker buildx imagetools create $(jq -cr '.target."runner-${{ matrix.variant }}".tags | map("-t " + .) | join(" ")' <<< "${METADATA}") \
-                    $(printf "${IMAGE_NAME}@sha256:%s " *)
+            - name: Create and inspect the manifest for the tested digests
               env:
+                  TARGET: runner-${{ matrix.variant }}
                   METADATA: ${{ needs.prepare.outputs.metadata }}
-
-            - name: Inspect image
+                  DIGESTS: ${{ needs.digests.outputs.images }}
               run: |
-                  # shellcheck disable=SC2046,SC2086
-                  docker buildx imagetools inspect $(jq -cr '.target."runner-${{ matrix.variant }}".tags | first' <<< "${METADATA}")
-              env:
-                  METADATA: ${{ needs.prepare.outputs.metadata }}
+                  set -euo pipefail
+                  tags="$(jq -er --arg target "$TARGET" '.target[$target].tags[]' <<< "$METADATA")"
+                  digests="$(jq -er --arg target "$TARGET" '.[$target][]' <<< "$DIGESTS")"
+                  args=()
+                  while read -r tag; do args+=(-t "$tag"); done <<< "$tags"
+                  while read -r digest; do args+=("$IMAGE_NAME@$digest"); done <<< "$digests"
+                  docker buildx imagetools create "${args[@]}"
+                  docker buildx imagetools inspect "${args[1]}"

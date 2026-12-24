@@ -22,9 +22,10 @@ cd /usr/src/frankenphp
 # Use the same watcher C source as the Go module pinned by FrankenPHP, rather
 # than resolving a mutable "latest" asset during compilation.
 watcher_dir="$(go mod download -json github.com/e-dant/watcher | jq -er '.Dir')"
+# FrankenPHP links the library. Skip the two standalone watcher CLIs.
 cmake -S "$watcher_dir" -B /tmp/watcher-build \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-Wno-error=use-after-free" \
-    -DCMAKE_INSTALL_LIBDIR=lib
+    -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_BIN=OFF
 cmake --build /tmp/watcher-build --parallel "$(nproc)"
 cmake --install /tmp/watcher-build
 
@@ -51,7 +52,11 @@ ldconfig
 # Use the released server entry point and its go.sum instead of rebuilding
 # via xcaddy with potentially different default Caddy modules or dependencies.
 export CGO_ENABLED=1
-export CGO_CFLAGS="-DFRANKENPHP_VERSION=${FRANKENPHP_VERSION} ${PHP_CFLAGS}"
+# cgo does not track changes in external headers. Include PHP's exact
+# version in its flags so the Go cache can be shared across PHP builds
+# without reusing native code compiled for a different libphp.
+php_version_id="$(php-config --vernum)"
+export CGO_CFLAGS="-DFRANKENPHP_VERSION=${FRANKENPHP_VERSION} -DPRVIOUS_PHP_VERSION_ID=${php_version_id} ${PHP_CFLAGS}"
 export CGO_CPPFLAGS="$PHP_CPPFLAGS"
 export CGO_LDFLAGS="-L/usr/local/lib -lssl -lcrypto -lreadline -largon2 -lcurl -lonig -lz ${PHP_LDFLAGS}"
 
@@ -69,3 +74,6 @@ install -D -m 0644 "$watcher_dir/license" "$output/usr/local/share/licenses/watc
 ln "$output/etc/caddy/Caddyfile" "$output/etc/frankenphp/Caddyfile"
 install -m 0644 package/content/index.php "$output/app/public/index.php"
 "$output/usr/local/bin/frankenphp" version
+# The version label alone does not exercise the embedded runtime.
+embedded_version="$("$output/usr/local/bin/frankenphp" php-cli -r 'echo PHP_VERSION;')"
+[[ "$embedded_version" == "$PHP_VERSION" ]]
