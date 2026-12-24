@@ -198,4 +198,37 @@ printf '%s\n' '["php-8-5-trixie-prod","php-8-4-trixie-dev","php-8-5-bookworm-dev
         {name: "php-8-5-trixie", targets: ["runner-php-8-5-trixie-prod", "runner-php-8-5-trixie-dev"]}
     ]' > /dev/null
 
-echo "Source resolver, scheduled build planner and build matrix checks passed."
+# Each native builder uploads one batch. Tests and tags must use the exact
+# target/platform pairs selected by the planner, including dev-only runs.
+variants='["php-8-4-trixie-dev","php-8-4-trixie-prod"]'
+collect_digests() {
+    jq -ces --argjson variants "$1" --argjson platforms '["linux/amd64","linux/arm64"]' \
+        -f "$repo/.github/scripts/collect-digests.jq"
+}
+
+jq -n '
+    def image($role; $arch; $hex): {
+        target: "runner-php-8-4-trixie-\($role)",
+        platform: "linux/\($arch)", digest: ("sha256:" + $hex * 64)
+    };
+    [image("dev"; "amd64"; "a"), image("prod"; "amd64"; "b")],
+    [image("dev"; "arm64"; "c"), image("prod"; "arm64"; "d")]
+' > "$tmp/digests.json"
+collect_digests "$variants" < "$tmp/digests.json" | jq -e '
+    .["runner-php-8-4-trixie-dev"]["linux/amd64"] == ("sha256:" + "a"*64)
+    and .["runner-php-8-4-trixie-prod"]["linux/arm64"] == ("sha256:" + "d"*64)
+' > /dev/null
+jq 'map(select(.target | endswith("-dev")))' "$tmp/digests.json" \
+    | collect_digests '["php-8-4-trixie-dev"]' \
+    | jq -e 'keys == ["runner-php-8-4-trixie-dev"]' > /dev/null
+
+for mutation in 'del(.[0])' '. + [.[0]]' '.[0].target = .[1].target' '.[0].target = "unselected"' \
+    '.[0].platform = "linux/other"' '.[0].digest = null' '.[0].digest = "sha256:bad"' \
+    '.[0].digest += "\n"' '.[0].digest = ("sha256:" + "a"*64)' '., null'; do
+    jq "$mutation" "$tmp/digests.json" > "$tmp/invalid.json"
+    if collect_digests "$variants" < "$tmp/invalid.json" > /dev/null 2>&1; then
+        fail "accepted invalid image metadata after $mutation"
+    fi
+done
+
+echo "Source resolver, scheduled build planner, build matrix and digest checks passed."

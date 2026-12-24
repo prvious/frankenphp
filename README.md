@@ -185,9 +185,16 @@ The daily build always rebuilds the development images. It rebuilds and republis
 `.github/scripts/plan-scheduled-build.sh` makes that decision and writes its reasons to the run's summary. If it cannot decide, every image is rebuilt.
 
 CI builds the selected dev and production targets together for each PHP
-minor, Debian suite and architecture. Each runner tests its local images
-with `test.php` before handing off digests for publication. Weekly and manual
-builds refresh the PECL extensions, including development-only Xdebug.
+minor, Debian suite and architecture. Pull requests run `test.php` against
+local images on the build runner without pushing to GHCR.
+
+Publishing builds push by digest and upload only the digest records. CI
+checks that every selected target has a distinct digest for each platform.
+Fresh native runners pull those exact digests from public GHCR and run
+`test.php` without package write access. Only after every test passes does
+CI use the same digests to create the multi-platform tags.
+
+Weekly and manual builds refresh the PECL extensions, including development-only Xdebug.
 Daily builds check for package upgrades in a separate layer and refresh
 the development dependencies, including pnpm and Composer.
 

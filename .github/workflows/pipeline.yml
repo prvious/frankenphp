@@ -39,7 +39,7 @@ jobs:
         steps:
             - uses: actions/checkout@v4
 
-            - name: Test source resolution and rebuild planning
+            - name: Test source resolution, rebuild planning and digest validation
               run: bash .github/scripts/test-source-build.sh
 
             - name: Set up Docker Buildx
@@ -104,25 +104,24 @@ jobs:
                   echo "batches=$batches" >> "$GITHUB_OUTPUT"
                   echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
 
-    build:
+    # PRs build and test on one runner with read-only permissions. Release
+    # builds use the same Bake settings but export only to GHCR by digest.
+    pull-request:
+        if: github.event_name == 'pull_request'
         name: Build and test ${{ matrix.batch.name }} on ${{ matrix.platform }}
-        runs-on: ${{ startsWith(matrix.platform, 'linux/arm') && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-        needs:
-            - prepare
-        permissions:
-            contents: read
-            packages: write
-        strategy:
+        runs-on: &native ${{ startsWith(matrix.platform, 'linux/arm') && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+        needs: prepare
+        strategy: &batches
             fail-fast: false
             matrix:
                 batch: ${{ fromJson(needs.prepare.outputs.batches) }}
                 platform: ${{ fromJson(needs.prepare.outputs.platforms) }}
-        steps:
+        steps: &build-steps
             - name: Prepare
               id: prepare
-              run: |
-                  platform=${{ matrix.platform }}
-                  echo "sanitized_platform=${platform//\//-}" >> "${GITHUB_OUTPUT}"
+              env:
+                  PLATFORM: ${{ matrix.platform }}
+              run: echo "sanitized_platform=${PLATFORM//\//-}" >> "$GITHUB_OUTPUT"
 
             - name: Checkout repository
               uses: actions/checkout@v4
@@ -166,8 +165,8 @@ jobs:
                       *.platform=${{ matrix.platform }}
                       *.cache-from=type=gha,scope=${{ matrix.batch.name }}-${{ steps.prepare.outputs.sanitized_platform }}
                       ${{ github.event_name != 'pull_request' && format('runner-*-dev.cache-to=type=gha,scope={0}-{1},mode=max,ignore-error=true', matrix.batch.name, steps.prepare.outputs.sanitized_platform) || '' }}
-                      runner-*-dev.output=type=docker,name=frankenphp:test-dev
-                      runner-*-prod.output=type=docker,name=frankenphp:test-prod
+                      ${{ github.event_name == 'pull_request' && 'runner-*-dev.output=type=docker,name=frankenphp:test-dev' || '' }}
+                      ${{ github.event_name == 'pull_request' && 'runner-*-prod.output=type=docker,name=frankenphp:test-prod' || '' }}
                       ${{ github.event_name != 'pull_request' && format('*.output=type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE_NAME) || '' }}
 
             - name: Retry build
@@ -176,48 +175,92 @@ jobs:
               uses: docker/bake-action@v6
               with: *bake
 
-            # Test on the same native runner. Only the digests have to travel
-            # to the publishing job, even when both targets were built.
-            - name: Test each selected image
+            - name: Test local images
+              if: github.event_name == 'pull_request'
               env:
                   TARGETS: ${{ toJson(matrix.batch.targets) }}
+                  PLATFORM: ${{ matrix.platform }}
+                  METADATA: ${{ needs.prepare.outputs.metadata }}
+              run: bash .github/scripts/test-images.sh local
+
+            - name: Record the published digests for this batch
+              if: github.event_name != 'pull_request'
+              env:
+                  TARGETS: ${{ toJson(matrix.batch.targets) }}
+                  PLATFORM: ${{ matrix.platform }}
                   METADATA: ${{ steps.build-retry.outputs.metadata || steps.build.outputs.metadata }}
               run: |
-                  set -euo pipefail
-                  targets="$(jq -er '.[]' <<< "$TARGETS")"
-                  while read -r target; do
-                      variant="${target##*-}"
-                      environment=production
-                      if [[ "$variant" == dev ]]; then environment=dev; fi
-                      args="$(jq -er --arg target "$target" '.target[$target].args' "$RUNNER_TEMP/sources.json")"
-                      docker run --rm --pull=never -v "$PWD/test.php:/test.php:ro" -e FORCE_COLOR=1 \
-                          -e EXPECTED_PHP_VERSION="$(jq -er .PHP_VERSION <<< "$args")" \
-                          -e EXPECTED_FRANKENPHP_VERSION="$(jq -er .FRANKENPHP_VERSION <<< "$args")" \
-                          -e EXPECTED_FFMPEG_VERSION="$(jq -er .FFMPEG_VERSION <<< "$args")" \
-                          "frankenphp:test-$variant" php /test.php "$environment"
+                  jq -e --argjson targets "$TARGETS" --arg platform "$PLATFORM" '
+                      [ $targets[] as $target | {
+                          target: $target, platform: $platform,
+                          digest: .[$target]["containerimage.digest"]
+                      } ]
+                  ' <<< "$METADATA" > "$RUNNER_TEMP/digests.json"
 
-                      if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
-                          digest="$(jq -er --arg target "$target" '.[$target]["containerimage.digest"]' <<< "$METADATA")"
-                          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-                          mkdir -p "/tmp/metadata/$target"
-                          touch "/tmp/metadata/$target/${digest#sha256:}"
-                      fi
-                  done <<< "$targets"
-
-            - name: Upload runner metadata
+            - name: Upload image digests
               if: github.event_name != 'pull_request'
               uses: actions/upload-artifact@v4
               with:
                   name: metadata-runner-${{ matrix.batch.name }}-${{ steps.prepare.outputs.sanitized_platform }}
-                  path: /tmp/metadata/
+                  path: ${{ runner.temp }}/digests.json
                   if-no-files-found: error
                   retention-days: 1
 
+    build:
+        if: github.event_name != 'pull_request'
+        name: Build ${{ matrix.batch.name }} on ${{ matrix.platform }}
+        runs-on: *native
+        needs: prepare
+        permissions:
+            contents: read
+            packages: write
+        strategy: *batches
+        steps: *build-steps
+
+    digests:
+        runs-on: ubuntu-24.04
+        needs: [prepare, build]
+        outputs:
+            images: ${{ steps.collect.outputs.images }}
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: actions/download-artifact@v4
+              with:
+                  pattern: metadata-runner-*
+                  path: ${{ runner.temp }}/metadata
+
+            - name: Validate the complete set before testing or tagging
+              id: collect
+              env:
+                  VARIANTS: ${{ needs.prepare.outputs.variants }}
+                  PLATFORMS: ${{ needs.prepare.outputs.platforms }}
+              run: |
+                  set -euo pipefail
+                  images="$(jq -ces --argjson variants "$VARIANTS" --argjson platforms "$PLATFORMS" \
+                      -f .github/scripts/collect-digests.jq "$RUNNER_TEMP"/metadata/*/digests.json)"
+                  echo "images=$images" >> "$GITHUB_OUTPUT"
+
+    # Pull the public, untagged digests on fresh runners without package write access.
+    test:
+        name: Test ${{ matrix.batch.name }} on ${{ matrix.platform }} by digest
+        runs-on: *native
+        needs: [prepare, digests]
+        strategy: *batches
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Test published images
+              env:
+                  TARGETS: ${{ toJson(matrix.batch.targets) }}
+                  PLATFORM: ${{ matrix.platform }}
+                  METADATA: ${{ needs.prepare.outputs.metadata }}
+                  DIGESTS: ${{ needs.digests.outputs.images }}
+              run: bash .github/scripts/test-images.sh registry
+
     push:
         runs-on: ubuntu-24.04
-        needs:
-            - prepare
-            - build
+        needs: [prepare, digests, test]
         if: github.event_name != 'pull_request'
         permissions:
             contents: read
@@ -227,13 +270,6 @@ jobs:
             matrix:
                 variant: ${{ fromJson(needs.prepare.outputs.variants) }}
         steps:
-            - name: Download metadata
-              uses: actions/download-artifact@v4
-              with:
-                  pattern: metadata-runner-*
-                  path: /tmp/metadata
-                  merge-multiple: true
-
             - name: Set up Docker Buildx
               uses: docker/setup-buildx-action@v3
 
@@ -244,22 +280,17 @@ jobs:
                   username: ${{ github.actor }}
                   password: ${{ secrets.GITHUB_TOKEN }}
 
-            - name: Create manifest list and push
-              working-directory: /tmp/metadata/runner-${{ matrix.variant }}
-              run: |
-                  set -euo pipefail
-                  shopt -s nullglob
-                  digests=(*)
-                  [[ "${#digests[@]}" -eq "$(jq -er --arg target "$TARGET" '.target[$target].platforms | length' <<< "$METADATA")" ]]
-                  mapfile -t tags < <(jq -r --arg target "$TARGET" '.target[$target].tags[] | "-t", .' <<< "$METADATA")
-                  docker buildx imagetools create "${tags[@]}" "${digests[@]/#/${IMAGE_NAME}@sha256:}"
+            - name: Create and inspect the manifest for the tested digests
               env:
                   TARGET: runner-${{ matrix.variant }}
                   METADATA: ${{ needs.prepare.outputs.metadata }}
-
-            - name: Inspect image
+                  DIGESTS: ${{ needs.digests.outputs.images }}
               run: |
-                  # shellcheck disable=SC2046,SC2086
-                  docker buildx imagetools inspect $(jq -cr '.target."runner-${{ matrix.variant }}".tags | first' <<< "${METADATA}")
-              env:
-                  METADATA: ${{ needs.prepare.outputs.metadata }}
+                  set -euo pipefail
+                  tags="$(jq -er --arg target "$TARGET" '.target[$target].tags[]' <<< "$METADATA")"
+                  digests="$(jq -er --arg target "$TARGET" '.[$target][]' <<< "$DIGESTS")"
+                  args=()
+                  while read -r tag; do args+=(-t "$tag"); done <<< "$tags"
+                  while read -r digest; do args+=("$IMAGE_NAME@$digest"); done <<< "$digests"
+                  docker buildx imagetools create "${args[@]}"
+                  docker buildx imagetools inspect "${args[1]}"
